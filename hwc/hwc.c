@@ -52,6 +52,9 @@ typedef struct omap4_hwc_module omap4_hwc_module_t;
 struct omap4_hwc_device {
     hwc_composer_device_t base;
 
+    __u16 aspect_ratio;
+    struct omap_video_timings ext_timings;
+    float m[2][3];
     IMG_framebuffer_device_public_t *fb_dev;
     struct dsscomp_setup_dispc_data dsscomp_data;
 
@@ -255,6 +258,129 @@ omap4_hwc_setup_layer(omap4_hwc_device_t *hwc_dev, struct dss2_ovl_info *ovl,
     oc->crop.h = layer->sourceCrop.bottom - layer->sourceCrop.top;
 }
 
+const float m_unit[2][3] = { { 1., 0., 0. }, { 0., 1., 0. } };
+
+static inline void m_translate(float m[2][3], int dx, int dy)
+{
+    m[0][2] += dx;
+    m[1][2] += dy;
+}
+
+static inline void m_scale1(float m[3], int from, int to)
+{
+    m[0] = m[0] * to / from;
+    m[1] = m[1] * to / from;
+    m[2] = m[2] * to / from;
+}
+
+static inline void m_scale(float m[2][3], int x_from, int x_to, int y_from, int y_to)
+{
+    m_scale1(m[0], x_from, x_to);
+    m_scale1(m[1], y_from, y_to);
+}
+
+static void m_rotate(float m[2][3], int quarter_turns)
+{
+    if (quarter_turns & 2)
+        m_scale(m, 1, -1, 1, -1);
+    if (quarter_turns & 1) {
+        int q;
+        q = m[0][0]; m[0][0] = -m[1][0]; m[1][0] = q;
+        q = m[0][1]; m[0][1] = -m[1][1]; m[1][1] = q;
+        q = m[0][2]; m[0][2] = -m[1][2]; m[1][2] = q;
+    }
+}
+
+static inline int m_round(float x)
+{
+    /* int truncates towards 0 */
+    return (int) (x < 0 ? x - 0.5 : x + 0.5);
+}
+
+static void set_ext_matrix(omap4_hwc_device_t *hwc_dev, int orig_w, int orig_h)
+{
+    /* target screen aspect ratio */
+    int target_x = hwc_dev->aspect_ratio >> 8;
+    int target_y = hwc_dev->aspect_ratio & 0xFF;
+    /* source pixel aspect ratio */
+    int source_x = 1;
+    int source_y = 1;
+
+    int target_w = hwc_dev->ext_timings.x_res;
+    int target_h = hwc_dev->ext_timings.y_res;
+    int cropped_w = target_w;
+    int cropped_h = target_h;
+    if (!target_x || !target_y) {
+        target_x = target_w;
+        target_y = target_h;
+    }
+
+    /* reorientation matrix is:
+       m = (center-from-target-center) * (scale-to-target) * (mirror) * (rotate) * (center-to-original-center) */
+
+    memcpy(hwc_dev->m, m_unit, sizeof(m_unit));
+    m_translate(hwc_dev->m, -orig_w >> 1, -orig_h >> 1);
+    m_rotate(hwc_dev->m, hwc_dev->ext & 3);
+    if (hwc_dev->ext & EXT_HFLIP)
+        m_scale(hwc_dev->m, 1, -1, 1, 1);
+
+    if (hwc_dev->ext & EXT_ROTATION & 1) {
+        int q = orig_w;
+        orig_w = orig_h;
+        orig_h = q;
+        q = source_x;
+        source_x = source_y;
+        source_y = q;
+    }
+
+    /* keep aspect ratio */
+    if (orig_w * source_x * target_y < orig_h * source_y * target_x)
+        cropped_w = orig_w * source_x * target_y * cropped_w / (orig_h * source_y * target_x);
+    else
+        cropped_h = orig_h * source_y * target_x * cropped_h / (orig_w * source_x * target_y);
+
+    m_scale(hwc_dev->m, orig_w, cropped_w, orig_h, cropped_h);
+    m_translate(hwc_dev->m, target_w >> 1, target_h >> 1);
+}
+
+static void
+omap4_hwc_create_ext_matrix(omap4_hwc_device_t *hwc_dev)
+{
+    /* use VGA external resolution as default */
+    if (!hwc_dev->ext_timings.x_res ||
+        !hwc_dev->ext_timings.y_res) {
+        hwc_dev->ext_timings.x_res = 640;
+        hwc_dev->ext_timings.y_res = 480;
+    }
+
+    /* if docking, we cannot create the matrix ahead of time as it depends on input size */
+    if (hwc_dev->ext && !(hwc_dev->ext & EXT_DOCK))
+        set_ext_matrix(hwc_dev, hwc_dev->fb_dev->base.width, hwc_dev->fb_dev->base.height);
+}
+
+static void
+omap4_hwc_adjust_ext_layer(omap4_hwc_device_t *hwc_dev, struct dss2_ovl_info *ovl)
+{
+    struct dss2_ovl_cfg *oc = &ovl->cfg;
+    float x, y, w, h;
+
+    /* display position */
+    x = hwc_dev->m[0][0] * oc->win.x + hwc_dev->m[0][1] * oc->win.y + hwc_dev->m[0][2];
+    y = hwc_dev->m[1][0] * oc->win.x + hwc_dev->m[1][1] * oc->win.y + hwc_dev->m[1][2];
+    w = hwc_dev->m[0][0] * oc->win.w + hwc_dev->m[0][1] * oc->win.h;
+    h = hwc_dev->m[1][0] * oc->win.w + hwc_dev->m[1][1] * oc->win.h;
+    oc->win.x = m_round(w > 0 ? x : x + w);
+    oc->win.y = m_round(h > 0 ? y : y + h);
+    oc->win.w = m_round(w > 0 ? w : -w);
+    oc->win.h = m_round(h > 0 ? h : -h);
+
+    /* combining transformations: F^a*R^b*F^i*R^j = F^(a+b)*R^(j+b*(-1)^i), because F*R = R^(-1)*F */
+    oc->rotation += (oc->mirror ? -1 : 1) * (hwc_dev->ext & EXT_ROTATION);
+    oc->rotation &= 3;
+    if (hwc_dev->ext & EXT_HFLIP)
+        oc->mirror = !oc->mirror;
+}
+
 static int omap4_hwc_is_valid_layer(hwc_layer_t *layer,
                                     IMG_native_handle_t *handle)
 {
@@ -277,6 +403,98 @@ static int omap4_hwc_is_valid_layer(hwc_layer_t *layer,
     return 1;
 }
 
+<<<<<<< HEAD
+=======
+struct counts {
+    unsigned int possible_overlay_layers;
+    unsigned int composited_layers;
+    unsigned int scaled_layers;
+    unsigned int RGB;
+    unsigned int BGR;
+    unsigned int NV12;
+    unsigned int displays;
+    unsigned int max_hw_overlays;
+    unsigned int max_scaling_overlays;
+};
+
+static inline int can_dss_render_all(omap4_hwc_device_t *hwc_dev, struct counts *num)
+{
+    int tv = hwc_dev->ext & EXT_TV;
+    int nonscaling_ovls = NUM_NONSCALING_OVERLAYS;
+    int tform = hwc_dev->ext & EXT_TRANSFORM;
+    num->max_hw_overlays = MAX_HW_OVERLAYS;
+
+    /*
+     * We cannot atomically switch overlays from one display to another.  First, they
+     * have to be disabled, and the disabling has to take effect on the current display.
+     * We keep track of the available number of overlays here.
+     */
+    if (hwc_dev->ext & EXT_DOCK) {
+        /* some overlays may already be used by the external display, so we account for this */
+
+        /* reserve just a video pipeline for HDMI if docking */
+        hwc_dev->ext_ovls = num->NV12 ? 1 : 0;
+        num->max_hw_overlays -= max(hwc_dev->ext_ovls, hwc_dev->last_ext_ovls);
+    } else if (hwc_dev->ext) {
+        /*
+         * otherwise, manage just from half the pipelines.  NOTE: there is
+         * no danger of having used too many overlays for external display here.
+         */
+        num->max_hw_overlays >>= 1;
+        nonscaling_ovls >>= 1;
+        hwc_dev->ext_ovls = MAX_HW_OVERLAYS - num->max_hw_overlays;
+    } else {
+        num->max_hw_overlays -= hwc_dev->last_ext_ovls;
+        hwc_dev->ext_ovls = 0;
+    }
+
+    /*
+     * :TRICKY: We may not have enough overlays on the external display.  We "reserve" them
+     * here to figure out if mirroring is supported, but may not do mirroring for the first
+     * frame while the overlays required for it are cleared.
+     */
+    hwc_dev->ext_ovls = min(MAX_HW_OVERLAYS - hwc_dev->last_int_ovls, hwc_dev->ext_ovls);
+
+    /* if not docking, we may be limited by last used external overlays */
+    if (hwc_dev->ext_ovls && hwc_dev->ext && !(hwc_dev->ext & EXT_DOCK))
+         num->max_hw_overlays = hwc_dev->ext_ovls;
+
+    num->max_scaling_overlays = num->max_hw_overlays - nonscaling_ovls;
+
+    return  /* must have at least one layer if using composition bypass to get sync object */
+            num->possible_overlay_layers &&
+            num->possible_overlay_layers <= num->max_hw_overlays &&
+            num->possible_overlay_layers == num->composited_layers &&
+            num->scaled_layers <= num->max_scaling_overlays &&
+            /* we cannot clone non-NV12 transformed layers */
+            (!tform || num->NV12 == num->possible_overlay_layers) &&
+            /* HDMI cannot display BGR */
+            (num->BGR == 0 || (num->RGB == 0 && !tv) || !hwc_dev->flags_rgb_order);
+}
+
+static inline int can_dss_render_layer(omap4_hwc_device_t *hwc_dev,
+            hwc_layer_t *layer)
+{
+    IMG_native_handle_t *handle = (IMG_native_handle_t *)layer->handle;
+
+    int tv = hwc_dev->ext & EXT_TV;
+    int tform = hwc_dev->ext & EXT_TRANSFORM;
+
+    return omap4_hwc_is_valid_layer(layer, handle) &&
+           /* cannot rotate non-NV12 layers on external display */
+           (!hwc_dev->ext || (hwc_dev->ext & EXT_DOCK) || !tform || is_NV12(handle->iFormat)) &&
+           /* skip non-NV12 layers if also using SGX (if nv12_only flag is set) */
+           (!hwc_dev->flags_nv12_only || (!hwc_dev->use_sgx || is_NV12(handle->iFormat))) &&
+           /* make sure RGB ordering is consistent (if rgb_order flag is set) */
+           (!(hwc_dev->swap_rb ? is_RGB(handle->iFormat) : is_BGR(handle->iFormat)) ||
+            !hwc_dev->flags_rgb_order) &&
+           /* TV can only render RGB */
+           !(tv && is_BGR(handle->iFormat)) &&
+           /* we can only rotate TILER2D buffers for external displays */
+           !(tform && !is_NV12(handle->iFormat));
+}
+
+>>>>>>> 2952fd7 (hwc: scale cloned UI/video to full screen with correct aspect ratio)
 static int omap4_hwc_prepare(struct hwc_composer_device *dev, hwc_layer_list_t* list)
 {
     omap4_hwc_device_t *hwc_dev = (omap4_hwc_device_t *)dev;
@@ -436,6 +654,47 @@ static int omap4_hwc_prepare(struct hwc_composer_device *dev, hwc_layer_list_t* 
         dsscomp->ovls[0].uv = (__u32) hwc_dev->buffers[0];
     }
 
+<<<<<<< HEAD
+=======
+    /* mirror layers */
+    hwc_dev->post2_layers = dsscomp->num_ovls;
+    if (hwc_dev->ext && hwc_dev->ext_ovls) {
+        int ix_back, ix_front, ix;
+        if (hwc_dev->ext & EXT_DOCK) {
+            /* mirror only NV12 layer */
+            ix_back = ix_front = ix_nv12;
+        } else {
+            /* mirror all layers */
+            ix_back = 0;
+            ix_front = dsscomp->num_ovls - 1;
+        }
+
+        for (ix = ix_back; ix >= 0 && ix <= ix_front; ix++) {
+            memcpy(dsscomp->ovls + dsscomp->num_ovls, dsscomp->ovls + ix, sizeof(dsscomp->ovls[ix]));
+            dsscomp->ovls[dsscomp->num_ovls].cfg.zorder += hwc_dev->post2_layers;
+
+            /* reserve overlays at end for other display */
+            dsscomp->ovls[dsscomp->num_ovls].cfg.ix = MAX_HW_OVERLAYS - 1 - (ix - ix_back);
+            dsscomp->ovls[dsscomp->num_ovls].cfg.mgr_ix = 1;
+            dsscomp->ovls[dsscomp->num_ovls].ba = ix;
+
+            if (hwc_dev->ext & EXT_DOCK) {
+                /* full screen video */
+                dsscomp->ovls[dsscomp->num_ovls].cfg.win.x = 0;
+                dsscomp->ovls[dsscomp->num_ovls].cfg.win.y = 0;
+                set_ext_matrix(hwc_dev, dsscomp->ovls[dsscomp->num_ovls].cfg.win.w,
+                               dsscomp->ovls[dsscomp->num_ovls].cfg.win.h);
+            }
+            omap4_hwc_adjust_ext_layer(hwc_dev, dsscomp->ovls + dsscomp->num_ovls);
+            dsscomp->num_ovls++;
+            z++;
+        }
+    }
+
+    if (z != dsscomp->num_ovls || dsscomp->num_ovls > MAX_HW_OVERLAYS)
+        LOGE("**** used %d z-layers for %d overlays\n", z, dsscomp->num_ovls);
+
+>>>>>>> 2952fd7 (hwc: scale cloned UI/video to full screen with correct aspect ratio)
     dsscomp->mode = DSSCOMP_SETUP_DISPLAY;
     dsscomp->mgr.ix = 0;
     dsscomp->mgr.alpha_blending = 1;
@@ -574,7 +833,6 @@ static void omap4_hwc_dump(struct hwc_composer_device *dev, char *buff, int buff
                           cfg->win.x, cfg->win.y, cfg->win.w, cfg->win.h);
         len = dump_printf(buff, buff_len, len, "     ix: %d\n", cfg->ix);
         len = dump_printf(buff, buff_len, len, "     zorder: %d\n\n", cfg->zorder);
-
     }
 }
 
@@ -615,6 +873,86 @@ err_out:
     return err;
 }
 
+<<<<<<< HEAD
+=======
+static void handle_hotplug(omap4_hwc_device_t *hwc_dev, int state)
+{
+    pthread_mutex_lock(&hwc_dev->lock);
+    hwc_dev->ext = 0;
+    if (state) {
+        struct dsscomp_display_info dis = { .ix = 1,  };
+        int ret = ioctl(hwc_dev->dsscomp_fd, DSSCOMP_QUERY_DISPLAY, &dis);
+        if (!ret) {
+            hwc_dev->ext_timings = dis.timings;
+            hwc_dev->aspect_ratio = dis.s3d_info.gap;	// temp way of getting aspect ratio
+            hwc_dev->ext = EXT_ON | 3;
+            if (dis.channel == OMAP_DSS_CHANNEL_DIGIT)
+                hwc_dev->ext |= EXT_TV;
+            ioctl(hwc_dev->hdmi_fb_fd, FBIOBLANK, FB_BLANK_UNBLANK);
+        }
+
+        /* FIXME set up hwc_dev->ext based on mirroring needs */
+        char value[PROPERTY_VALUE_MAX];
+        property_get("debug.hwc.ext", value, "0");
+        hwc_dev->ext |= atoi(value) & EXT_DOCK;
+    }
+    omap4_hwc_create_ext_matrix(hwc_dev);
+    LOGI("external display changed (state=%d, on=%d, dock=%d, tv=%d, trform=%ddeg%s)", state,
+         !!hwc_dev->ext, !!(hwc_dev->ext & EXT_DOCK),
+         !!(hwc_dev->ext & EXT_TV), hwc_dev->ext & EXT_ROTATION,
+         (hwc_dev->ext & EXT_HFLIP) ? "+hflip" : "");
+    pthread_mutex_unlock(&hwc_dev->lock);
+
+    if (hwc_dev->procs && hwc_dev->procs->invalidate) {
+            hwc_dev->procs->invalidate(hwc_dev->procs);
+            usleep(30000);
+            hwc_dev->procs->invalidate(hwc_dev->procs);
+    }
+}
+
+static void handle_uevents(omap4_hwc_device_t *hwc_dev, const char *s)
+{
+    if (strcmp(s, "change@/devices/virtual/switch/hdmi"))
+        return;
+
+    s += strlen(s) + 1;
+
+    while(*s) {
+        if (!strncmp(s, "SWITCH_STATE=", strlen("SWITCH_STATE="))) {
+            int state = atoi(s + strlen("SWITCH_STATE="));
+            handle_hotplug(hwc_dev, state);
+        }
+
+        s += strlen(s) + 1;
+    }
+}
+
+static void *omap4_hwc_hdmi_thread(void *data)
+{
+    omap4_hwc_device_t *hwc_dev = data;
+    static char uevent_desc[4096];
+    uevent_init();
+
+    memset(uevent_desc, 0, sizeof(uevent_desc));
+
+    do {
+        /* keep last 2 zeroes to ensure double 0 termination */
+        uevent_next_event(uevent_desc, sizeof(uevent_desc) - 2);
+        handle_uevents(hwc_dev, uevent_desc);
+    } while (1);
+
+    return NULL;
+}
+
+static void omap4_hwc_registerProcs(struct hwc_composer_device* dev,
+                                    hwc_procs_t const* procs)
+{
+        omap4_hwc_device_t *hwc_dev = (omap4_hwc_device_t *) dev;
+
+        hwc_dev->procs = (typeof(hwc_dev->procs)) procs;
+}
+
+>>>>>>> 2952fd7 (hwc: scale cloned UI/video to full screen with correct aspect ratio)
 static int omap4_hwc_device_open(const hw_module_t* module, const char* name,
                 hw_device_t** device)
 {
